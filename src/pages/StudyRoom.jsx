@@ -1,5 +1,5 @@
 
-import { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 import socket, {
   connectSocket,
@@ -15,7 +15,7 @@ function StudyRoom() {
   );
 
   const [meetingStarted, setMeetingStarted] = useState(false);
-  const [micOn, setMicOn] = useState(true);
+  const [micOn, setMicOn] = useState(false);
   const [cameraOn, setCameraOn] = useState(false);
   const [sharingScreen, setSharingScreen] = useState(false);
   const [error, setError] = useState("");
@@ -31,47 +31,37 @@ function StudyRoom() {
   const pendingCandidates = useRef({});
   const remoteVideoRefs = useRef({});
 
-  // Peer connection ka video sender find karna
+  // Video sender find karna
   const getVideoSender = (peer) => {
-    const videoTransceiver = peer
-      .getTransceivers()
-      .find(
-        (transceiver) =>
-          transceiver.receiver.track.kind === "video"
-      );
+    const transceiver = peer.getTransceivers().find(
+      (item) => item.receiver.track.kind === "video"
+    );
 
-    return videoTransceiver?.sender || null;
+    return transceiver?.sender || null;
   };
 
-  // Local video preview show karna
+  // Local video preview
   useEffect(() => {
-    if (localVideoRef.current) {
-      const stream =
-        screenStreamRef.current || localStreamRef.current;
+    if (!localVideoRef.current) return;
 
-      localVideoRef.current.srcObject = stream || null;
+    const stream =
+      screenStreamRef.current || localStreamRef.current;
 
-      if (stream) {
-        localVideoRef.current.play().catch((error) => {
-          console.log("Local video play error:", error);
-        });
-      }
+    localVideoRef.current.srcObject = stream || null;
+
+    if (stream) {
+      localVideoRef.current.play().catch(() => {});
     }
-  }, [meetingStarted, sharingScreen]);
+  }, [meetingStarted, sharingScreen, cameraOn]);
 
-  // Remote videos show karna
+  // Remote video preview
   useEffect(() => {
     Object.entries(remoteStreams).forEach(([id, stream]) => {
       const video = remoteVideoRefs.current[id];
 
       if (video && video.srcObject !== stream) {
         video.srcObject = stream;
-
-        video.play().catch((error) => {
-          if (error.name !== "AbortError") {
-            console.log("Remote video play error:", error);
-          }
-        });
+        video.play().catch(() => {});
       }
     });
   }, [remoteStreams]);
@@ -88,13 +78,11 @@ function StudyRoom() {
       ]
     });
 
-    // Video transceiver pehle se add karna.
-    // Isse baad mein camera ON karne par naya offer zaroori nahi hoga.
+    // Video ke liye transceiver
     const videoTransceiver = peer.addTransceiver("video", {
       direction: "sendrecv"
     });
 
-    // Available video track attach karna
     const videoTrack =
       localStreamRef.current?.getVideoTracks()[0];
 
@@ -102,12 +90,12 @@ function StudyRoom() {
       videoTransceiver.sender.replaceTrack(videoTrack);
     }
 
-    // Available audio tracks attach karna
+    // Audio tracks add karna
     localStreamRef.current?.getAudioTracks().forEach((track) => {
       peer.addTrack(track, localStreamRef.current);
     });
 
-    // Remote video aur audio receive karna
+    // Remote stream receive karna
     peer.ontrack = (event) => {
       let stream = event.streams[0];
 
@@ -132,11 +120,7 @@ function StudyRoom() {
     };
 
     peer.onconnectionstatechange = () => {
-      console.log(
-        "Peer connection state:",
-        targetId,
-        peer.connectionState
-      );
+      console.log("Peer connection:", peer.connectionState);
     };
 
     peerConnections.current[targetId] = peer;
@@ -144,11 +128,28 @@ function StudyRoom() {
     return peer;
   };
 
+  // Pending ICE candidates add karna
+  const addPendingCandidates = async (peer, targetId) => {
+    const candidates =
+      pendingCandidates.current[targetId] || [];
+
+    for (const candidate of candidates) {
+      try {
+        await peer.addIceCandidate(
+          new RTCIceCandidate(candidate)
+        );
+      } catch (error) {
+        console.log("ICE error:", error);
+      }
+    }
+
+    pendingCandidates.current[targetId] = [];
+  };
+
   // Offer send karna
   const sendOffer = async (targetId) => {
     try {
       const peer = createPeerConnection(targetId);
-
       const offer = await peer.createOffer();
 
       await peer.setLocalDescription(offer);
@@ -160,6 +161,166 @@ function StudyRoom() {
     } catch (error) {
       console.error("Offer error:", error);
     }
+  };
+
+  // Socket listeners setup karna
+  const setupSocketListeners = () => {
+    socket.off("user-joined");
+    socket.off("room-users");
+    socket.off("room-full");
+    socket.off("webrtc-offer");
+    socket.off("webrtc-answer");
+    socket.off("ice-candidate");
+    socket.off("user-left");
+    socket.off("receive-message");
+    socket.off("message-deleted-for-me");
+    socket.off("message-deleted-for-everyone");
+
+    // Existing participants receive karna
+    socket.on("room-users", (users) => {
+      const allUsers = [
+        { socketId: socket.id, userName },
+        ...(Array.isArray(users) ? users : [])
+      ];
+
+      setParticipants(
+        allUsers.filter(
+          (item, index, array) =>
+            array.findIndex(
+              (user) => user.socketId === item.socketId
+            ) === index
+        )
+      );
+    });
+
+    // Naya student join hone par
+    socket.on("user-joined", ({ socketId, userName: joinedName }) => {
+      setParticipants((previous) => {
+        if (
+          previous.some((item) => item.socketId === socketId)
+        ) {
+          return previous;
+        }
+
+        return [
+          ...previous,
+          {
+            socketId,
+            userName: joinedName || "Student"
+          }
+        ];
+      });
+
+      sendOffer(socketId);
+    });
+
+    // Room full hone par
+    socket.on("room-full", () => {
+      setError("Meeting room is full. Maximum 5 students allowed.");
+      stopMeeting();
+    });
+
+    // Offer receive karna
+    socket.on("webrtc-offer", async ({ senderId, offer }) => {
+      try {
+        const peer = createPeerConnection(senderId);
+
+        await peer.setRemoteDescription(
+          new RTCSessionDescription(offer)
+        );
+
+        await addPendingCandidates(peer, senderId);
+
+        const answer = await peer.createAnswer();
+
+        await peer.setLocalDescription(answer);
+
+        socket.emit("webrtc-answer", {
+          targetId: senderId,
+          answer
+        });
+      } catch (error) {
+        console.error("Offer receive error:", error);
+      }
+    });
+
+    // Answer receive karna
+    socket.on("webrtc-answer", async ({ senderId, answer }) => {
+      try {
+        const peer = peerConnections.current[senderId];
+
+        if (!peer) return;
+
+        await peer.setRemoteDescription(
+          new RTCSessionDescription(answer)
+        );
+
+        await addPendingCandidates(peer, senderId);
+      } catch (error) {
+        console.error("Answer receive error:", error);
+      }
+    });
+
+    // ICE candidate receive karna
+    socket.on("ice-candidate", async ({ senderId, candidate }) => {
+      try {
+        const peer = peerConnections.current[senderId];
+
+        if (peer?.remoteDescription) {
+          await peer.addIceCandidate(
+            new RTCIceCandidate(candidate)
+          );
+        } else {
+          if (!pendingCandidates.current[senderId]) {
+            pendingCandidates.current[senderId] = [];
+          }
+
+          pendingCandidates.current[senderId].push(candidate);
+        }
+      } catch (error) {
+        console.error("ICE candidate error:", error);
+      }
+    });
+
+    // Student leave karne par
+    socket.on("user-left", ({ socketId }) => {
+      peerConnections.current[socketId]?.close();
+
+      delete peerConnections.current[socketId];
+      delete pendingCandidates.current[socketId];
+      delete remoteVideoRefs.current[socketId];
+
+      setRemoteStreams((previous) => {
+        const updated = { ...previous };
+        delete updated[socketId];
+        return updated;
+      });
+
+      setParticipants((previous) =>
+        previous.filter(
+          (item) => item.socketId !== socketId
+        )
+      );
+    });
+
+    // Chat messages receive karna
+    socket.on("receive-message", (data) => {
+      setMessages((previous) => [...previous, data]);
+    });
+
+    // Delete for me
+    socket.on("message-deleted-for-me", ({ messageId }) => {
+      setMessages((previous) =>
+        previous.filter((item) => item.id !== messageId)
+      );
+    });
+
+    // Delete for everyone
+    socket.on("message-deleted-for-everyone", ({ messageId }) => {
+      setMessages((previous) =>
+        previous.filter((item) => item.id !== messageId)
+      );
+    });
   };
 
   // Meeting start ya join karna
@@ -178,55 +339,40 @@ function StudyRoom() {
       }
 
       if (!navigator.mediaDevices?.getUserMedia) {
-        throw new Error(
-          "Your browser does not support camera access."
-        );
+        throw new Error("Camera access is not supported by this browser.");
       }
 
-      let stream = null;
+      let stream;
       let mediaMessage = "";
 
-      // Camera aur microphone dono start karne ki koshish
+      // Camera aur microphone dono start karna
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           video: true,
           audio: true
         });
       } catch (mediaError) {
-        console.error(
-          "Camera and microphone error:",
-          mediaError
-        );
+        console.log("Camera and microphone error:", mediaError);
 
-        // Sirf camera try karna
+        // Camera unavailable ho toh microphone try karna
         try {
           stream = await navigator.mediaDevices.getUserMedia({
-            video: true,
-            audio: false
+            video: false,
+            audio: true
           });
 
           mediaMessage =
-            "Microphone unavailable. Meeting started with video only.";
-        } catch (videoError) {
-          console.error("Camera only error:", videoError);
+            mediaError.name === "NotReadableError"
+              ? "Camera is already in use. You joined with audio only."
+              : "Camera unavailable. You joined with audio only.";
 
-          // Sirf microphone try karna
-          try {
-            stream = await navigator.mediaDevices.getUserMedia({
-              video: false,
-              audio: true
-            });
+        } catch (audioError) {
+          console.log("Microphone error:", audioError);
 
-            mediaMessage =
-              "Camera unavailable. Meeting started with audio only.";
-          } catch (audioError) {
-            console.error("Audio only error:", audioError);
+          stream = new MediaStream();
 
-            stream = new MediaStream();
-
-            mediaMessage =
-              "Camera and microphone unavailable. You joined without audio/video.";
-          }
+          mediaMessage =
+            "Camera and microphone unavailable. You joined without audio/video.";
         }
       }
 
@@ -239,200 +385,12 @@ function StudyRoom() {
         setError(mediaMessage);
       }
 
-      // Purane socket listeners remove karna
-      socket.off("user-joined");
-      socket.off("room-users");
-      socket.off("room-full");
-      socket.off("webrtc-offer");
-      socket.off("webrtc-answer");
-      socket.off("ice-candidate");
-      socket.off("user-left");
-      socket.off("receive-message");
-      socket.off("message-deleted-for-me");
-      socket.off("message-deleted-for-everyone");
-
-      // Room users receive karna
-      socket.on("room-users", (users) => {
-        setParticipants((previous) => {
-          const allUsers = [
-            {
-              socketId: socket.id,
-              userName
-            },
-            ...(Array.isArray(users) ? users : [])
-          ];
-
-          return allUsers.filter(
-            (participant, index, array) =>
-              array.findIndex(
-                (item) =>
-                  item.socketId === participant.socketId
-              ) === index
-          );
-        });
-      });
-
-      // Naya student join hone par
-      socket.on("user-joined", ({ socketId, userName: joinedName }) => {
-        setParticipants((previous) => {
-          const alreadyExists = previous.some(
-            (participant) =>
-              participant.socketId === socketId
-          );
-
-          if (alreadyExists) return previous;
-
-          return [
-            ...previous,
-            {
-              socketId,
-              userName: joinedName || "Student"
-            }
-          ];
-        });
-
-        sendOffer(socketId);
-      });
-
-      // Room full hone par
-      socket.on("room-full", () => {
-        setError(
-          "Meeting room is full. Maximum 5 students allowed."
-        );
-        stopMeeting();
-      });
-
-      // Offer receive karna
-      socket.on("webrtc-offer", async ({ senderId, offer }) => {
-        try {
-          const peer = createPeerConnection(senderId);
-
-          await peer.setRemoteDescription(
-            new RTCSessionDescription(offer)
-          );
-
-          const candidates =
-            pendingCandidates.current[senderId] || [];
-
-          for (const candidate of candidates) {
-            await peer.addIceCandidate(
-              new RTCIceCandidate(candidate)
-            );
-          }
-
-          pendingCandidates.current[senderId] = [];
-
-          const answer = await peer.createAnswer();
-
-          await peer.setLocalDescription(answer);
-
-          socket.emit("webrtc-answer", {
-            targetId: senderId,
-            answer
-          });
-        } catch (error) {
-          console.error("Offer receive error:", error);
-        }
-      });
-
-      // Answer receive karna
-      socket.on("webrtc-answer", async ({ senderId, answer }) => {
-        try {
-          const peer = peerConnections.current[senderId];
-
-          if (!peer) return;
-
-          await peer.setRemoteDescription(
-            new RTCSessionDescription(answer)
-          );
-
-          const candidates =
-            pendingCandidates.current[senderId] || [];
-
-          for (const candidate of candidates) {
-            await peer.addIceCandidate(
-              new RTCIceCandidate(candidate)
-            );
-          }
-
-          pendingCandidates.current[senderId] = [];
-        } catch (error) {
-          console.error("Answer receive error:", error);
-        }
-      });
-
-      // ICE candidates receive karna
-      socket.on("ice-candidate", async ({ senderId, candidate }) => {
-        try {
-          const peer = peerConnections.current[senderId];
-
-          if (peer && peer.remoteDescription) {
-            await peer.addIceCandidate(
-              new RTCIceCandidate(candidate)
-            );
-          } else {
-            if (!pendingCandidates.current[senderId]) {
-              pendingCandidates.current[senderId] = [];
-            }
-
-            pendingCandidates.current[senderId].push(candidate);
-          }
-        } catch (error) {
-          console.error("ICE candidate error:", error);
-        }
-      });
-
-      // Student leave karne par
-      socket.on("user-left", ({ socketId }) => {
-        peerConnections.current[socketId]?.close();
-
-        delete peerConnections.current[socketId];
-        delete pendingCandidates.current[socketId];
-
-        setRemoteStreams((previous) => {
-          const updated = { ...previous };
-          delete updated[socketId];
-          return updated;
-        });
-
-        setParticipants((previous) =>
-          previous.filter(
-            (participant) =>
-              participant.socketId !== socketId
-          )
-        );
-      });
-
-      // Chat messages receive karna
-      socket.on("receive-message", (data) => {
-        setMessages((previous) => [...previous, data]);
-      });
-
-      // Delete for me
-      socket.on("message-deleted-for-me", ({ messageId }) => {
-        setMessages((previous) =>
-          previous.filter(
-            (message) => message.id !== messageId
-          )
-        );
-      });
-
-      // Delete for everyone
-      socket.on("message-deleted-for-everyone", ({ messageId }) => {
-        setMessages((previous) =>
-          previous.filter(
-            (message) => message.id !== messageId
-          )
-        );
-      });
+      setupSocketListeners();
 
       // Room join karna
       const enterRoom = () => {
         setParticipants([
-          {
-            socketId: socket.id,
-            userName
-          }
+          { socketId: socket.id, userName }
         ]);
 
         joinRoom(id.trim(), userName);
@@ -447,10 +405,7 @@ function StudyRoom() {
         socket.once("connect", enterRoom);
 
         socket.once("connect_error", (socketError) => {
-          console.error(
-            "Socket connection error:",
-            socketError
-          );
+          console.error("Socket error:", socketError);
 
           setError("Server connection failed. Please try again.");
 
@@ -466,23 +421,7 @@ function StudyRoom() {
     } catch (error) {
       console.error("Meeting error:", error);
 
-      if (error.name === "NotReadableError") {
-        setError(
-          "Camera or microphone is already in use. Close other apps and try again."
-        );
-      } else if (error.name === "NotAllowedError") {
-        setError(
-          "Camera and microphone permission denied. Please allow access."
-        );
-      } else if (error.name === "NotFoundError") {
-        setError(
-          "Camera or microphone not found. Please connect your device."
-        );
-      } else {
-        setError(
-          error.message || "Unable to start meeting. Please try again."
-        );
-      }
+      setError(error.message || "Unable to start meeting.");
 
       localStreamRef.current?.getTracks().forEach((track) => {
         track.stop();
@@ -502,22 +441,20 @@ function StudyRoom() {
     startMeeting(newRoomId);
   };
 
-  // Camera ON ya OFF karna
+  // Camera ON/OFF karna
   const toggleCamera = async () => {
     try {
       let cameraTrack =
         localStreamRef.current?.getVideoTracks()[0];
 
-      // Agar camera track pehle se available hai
       if (cameraTrack && cameraTrack.readyState === "live") {
         cameraTrack.enabled = !cameraTrack.enabled;
-
         setCameraOn(cameraTrack.enabled);
         setError("");
         return;
       }
 
-      // Naya camera track start karna
+      // Camera dobara start karna
       const cameraStream =
         await navigator.mediaDevices.getUserMedia({
           video: true,
@@ -532,62 +469,50 @@ function StudyRoom() {
 
       localStreamRef.current.addTrack(cameraTrack);
 
-      // Har connected student ke video sender par track lagana
-      const replacePromises = Object.values(
-        peerConnections.current
-      ).map(async (peer) => {
-        const sender = getVideoSender(peer);
+      // Sabhi participants ko video track bhejna
+      await Promise.all(
+        Object.values(peerConnections.current).map(async (peer) => {
+          const sender = getVideoSender(peer);
 
-        if (sender) {
-          await sender.replaceTrack(cameraTrack);
-        }
-      });
+          if (sender) {
+            await sender.replaceTrack(cameraTrack);
+          }
+        })
+      );
 
-      await Promise.all(replacePromises);
-
-      // Local preview update karna
       if (localVideoRef.current) {
-        localVideoRef.current.srcObject =
-          localStreamRef.current;
-
-        localVideoRef.current.play().catch((error) => {
-          console.log("Local camera preview error:", error);
-        });
+        localVideoRef.current.srcObject = localStreamRef.current;
+        await localVideoRef.current.play();
       }
 
       setCameraOn(true);
       setError("");
     } catch (error) {
-      console.error("Camera start error:", error);
+      console.error("Camera error:", error);
 
       if (error.name === "NotReadableError") {
-        setError(
-          "Camera is being used by another application or browser. Close the other camera session and try again."
-        );
+        setError("Camera is already being used by another browser.");
       } else if (error.name === "NotAllowedError") {
-        setError(
-          "Please allow camera permission in your browser."
-        );
+        setError("Please allow camera permission.");
+      } else if (error.name === "NotFoundError") {
+        setError("Camera not found.");
       } else {
-        setError(
-          error.message || "Unable to start camera."
-        );
+        setError(error.message || "Unable to start camera.");
       }
     }
   };
 
-  // Microphone mute ya unmute karna
+  // Microphone mute/unmute
   const toggleMic = () => {
     const audioTrack =
       localStreamRef.current?.getAudioTracks()[0];
 
     if (!audioTrack || audioTrack.readyState !== "live") {
-      setError("Microphone is not available on this device.");
+      setError("Microphone is not available.");
       return;
     }
 
     audioTrack.enabled = !audioTrack.enabled;
-
     setMicOn(audioTrack.enabled);
     setError("");
   };
@@ -604,18 +529,15 @@ function StudyRoom() {
 
       const screenTrack = screenStream.getVideoTracks()[0];
 
-      // Screen track sabhi students ko bhejna
-      const replacePromises = Object.values(
-        peerConnections.current
-      ).map(async (peer) => {
-        const sender = getVideoSender(peer);
+      await Promise.all(
+        Object.values(peerConnections.current).map(async (peer) => {
+          const sender = getVideoSender(peer);
 
-        if (sender) {
-          await sender.replaceTrack(screenTrack);
-        }
-      });
-
-      await Promise.all(replacePromises);
+          if (sender) {
+            await sender.replaceTrack(screenTrack);
+          }
+        })
+      );
 
       if (localVideoRef.current) {
         localVideoRef.current.srcObject = screenStream;
@@ -627,7 +549,6 @@ function StudyRoom() {
       screenTrack.onended = stopScreenShare;
     } catch (error) {
       console.error("Screen sharing error:", error);
-
       setError("Screen sharing could not be started.");
     }
   };
@@ -637,22 +558,19 @@ function StudyRoom() {
     const cameraTrack =
       localStreamRef.current?.getVideoTracks()[0];
 
-    const replacePromises = Object.values(
-      peerConnections.current
-    ).map(async (peer) => {
-      const sender = getVideoSender(peer);
+    await Promise.allSettled(
+      Object.values(peerConnections.current).map(async (peer) => {
+        const sender = getVideoSender(peer);
 
-      if (sender) {
-        await sender.replaceTrack(
-          cameraTrack &&
-          cameraTrack.readyState === "live"
-            ? cameraTrack
-            : null
-        );
-      }
-    });
-
-    await Promise.allSettled(replacePromises);
+        if (sender) {
+          await sender.replaceTrack(
+            cameraTrack && cameraTrack.readyState === "live"
+              ? cameraTrack
+              : null
+          );
+        }
+      })
+    );
 
     screenStreamRef.current?.getTracks().forEach((track) => {
       track.stop();
@@ -661,8 +579,7 @@ function StudyRoom() {
     screenStreamRef.current = null;
 
     if (localVideoRef.current) {
-      localVideoRef.current.srcObject =
-        localStreamRef.current;
+      localVideoRef.current.srcObject = localStreamRef.current;
     }
 
     setSharingScreen(false);
@@ -683,20 +600,18 @@ function StudyRoom() {
     setChatMessage("");
   };
 
-  // Message sirf apni chat se delete karna
+  // Delete for me
   const deleteForMe = (messageId) => {
-    socket.emit("delete-for-me", {
-      messageId
-    });
+    socket.emit("delete-for-me", { messageId });
   };
 
-  // Message sabhi ki chat se delete karna
+  // Delete for everyone
   const deleteForEveryone = (messageId) => {
-    const confirmDelete = window.confirm(
-      "Are you sure you want to delete this message for everyone?"
-    );
-
-    if (!confirmDelete) return;
+    if (
+      !window.confirm(
+        "Are you sure you want to delete this message for everyone?"
+      )
+    ) return;
 
     socket.emit("delete-for-everyone", {
       roomId,
@@ -720,9 +635,9 @@ function StudyRoom() {
 
     peerConnections.current = {};
     pendingCandidates.current = {};
-
     localStreamRef.current = null;
     screenStreamRef.current = null;
+    remoteVideoRefs.current = {};
 
     leaveRoom();
 
@@ -749,7 +664,7 @@ function StudyRoom() {
     setMicOn(false);
   };
 
-  // Component close hone par cleanup karna
+  // Component close hone par cleanup
   useEffect(() => {
     return () => {
       screenStreamRef.current?.getTracks().forEach((track) => {
@@ -873,7 +788,7 @@ function StudyRoom() {
                   ref={(element) => {
                     remoteVideoRefs.current[id] = element;
 
-                    if (element && stream && element.srcObject !== stream) {
+                    if (element && element.srcObject !== stream) {
                       element.srcObject = stream;
                     }
                   }}
@@ -948,9 +863,7 @@ function StudyRoom() {
                         <button
                           type="button"
                           className="delete-everyone-btn"
-                          onClick={() =>
-                            deleteForEveryone(message.id)
-                          }
+                          onClick={() => deleteForEveryone(message.id)}
                         >
                           Delete for Everyone
                         </button>
